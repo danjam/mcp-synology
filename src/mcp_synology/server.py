@@ -478,6 +478,34 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
         return nas.call(run)
 
+    @tool(Tier.READ, READ)
+    def cloudsync_task(sess_id: Annotated[int, Field(ge=0, description="sync task id from cloudsync_status")]) -> dict[str, Any]:
+        """One Cloud Sync task's settings: sync direction, whether deletes in the source reach the destination (deletes_propagate), advanced consistency check, and its filters (excluded extensions, names, folders, maximum file size). DSM counts files still to sync per connection only (cloudsync_status), not per task."""
+
+        def run(a: Apis) -> dict[str, Any]:
+            try:
+                st = _raw(a, "SYNO.CloudSync", "get_session_setting", session_id=sess_id)
+            except SynoBaseException as e:
+                if _must_propagate(e) or getattr(e, "error_code", None) != 401:
+                    raise
+                raise ToolError(f"Cloud Sync task {sess_id} not found (DSM error 401); sess_id comes from cloudsync_status")
+            f = _raw(a, "SYNO.CloudSync", "get_selective_sync_config", session_id=sess_id)
+            return _compact({
+                "sess_id": sess_id,
+                "direction": st.get("sync_direction"),
+                "priority": st.get("priority"),
+                "deletes_propagate": None if st.get("no_delete") is None else _onoff(not st["no_delete"]),
+                "advanced_consistency_check": _onoff(st.get("sync_attr_check_option")),
+                "server_side_encryption": st.get("enable_server_encryption"),
+                "convert_google_docs": st.get("google_drive_convert_online_doc"),
+                "excluded_extensions": (f.get("filtered_extensions") or []) + (f.get("user_defined_extensions") or []),
+                "excluded_names": (f.get("filtered_names") or []) + (f.get("user_defined_names") or []),
+                "excluded_folders": f.get("filtered_paths"),
+                "max_file_size": _size(f.get("filtered_max_upload_size")) if f.get("filtered_max_upload_size") else None,
+            })
+
+        return nas.call(run)
+
     @tool(Tier.WRITE, WRITE)
     def cloudsync_pause(conn_id: ConnId) -> dict[str, Any]:
         """Pause syncing for one Cloud Sync connection."""
@@ -878,7 +906,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
     @tool(Tier.READ, READ)
     def filestation_list(
-        path: Annotated[str, Field(description='folder path, e.g. "/media/film"')],
+        path: Annotated[str, Field(description='folder path, e.g. "/photos/2024"')],
         limit: Annotated[int, Field(ge=1, le=1000)] = 100,
         offset: Annotated[int, Field(ge=0)] = 0,
         pattern: Annotated[str, Field(description='glob, e.g. "*.jpg"')] = "",
@@ -912,6 +940,124 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
         return nas.call(run)
 
+    @tool(Tier.READ, READ)
+    def share_settings() -> dict[str, Any]:
+        """Shared folder settings that decide whether lost or damaged files can be recovered: recycle bin, data checksum (Btrfs integrity), compression, snapshot support, encryption, quota and space used."""
+
+        def run(a: Apis) -> dict[str, Any]:
+            d = _raw(a, "SYNO.Core.Share", "list", additional=json.dumps(
+                ["recyclebin", "share_quota", "enable_share_cow", "enable_share_compress", "support_snapshot",
+                 "encryption", "hidden"]))
+            rows = []
+            for s in d.get("shares", []):
+                quota = s.get("quota_value")
+                rows.append({
+                    "name": s.get("name"),
+                    "volume": s.get("vol_path"),
+                    "used": _size(float(s["share_quota_used"]) * MIB) if s.get("share_quota_used") is not None else None,
+                    "quota": _size(float(quota) * MIB) if quota else None,
+                    "recycle_bin": _onoff(s.get("enable_recycle_bin")),
+                    "recycle_bin_admin_only": s.get("recycle_bin_admin_only"),
+                    "data_checksum": _onoff(s.get("enable_share_cow")),
+                    "compression": _onoff(s.get("enable_share_compress")),
+                    "snapshots_supported": _onoff(s.get("support_snapshot")),
+                    "encrypted": bool(s.get("encryption")),
+                    "hidden": s.get("hidden"),
+                    "usb": s.get("is_usb_share"),
+                })
+            return _table(rows, ["name", "volume", "used", "quota", "recycle_bin", "recycle_bin_admin_only",
+                                 "data_checksum", "compression", "snapshots_supported", "encrypted", "hidden", "usb"])
+
+        return nas.call(run)
+
+    @tool(Tier.READ, READ)
+    def filestation_dir_size(
+        paths: Annotated[list[str], Field(min_length=1, max_length=20, description='folders, e.g. ["/photos/2024"]')],
+        timeout_s: Annotated[int, Field(ge=5, le=600, description="overall time limit")] = 60,
+    ) -> dict[str, Any]:
+        """Total size, file count and subfolder count of folders, counted on the NAS. It walks every file, so a large tree is slow and keeps the disks busy: avoid big trees during backups or heavy syncs. A folder not finished within timeout_s is shown as partial, with the counts reached so far."""
+        deadline = time.monotonic() + timeout_s
+        problems = _path_problems(nas, paths, want_dir=True)
+        rows = []
+        for p in paths:
+            row: dict[str, Any] = {"path": p}
+            if p in problems:
+                row["error"] = problems[p]
+            elif time.monotonic() >= deadline:
+                row["error"] = "not started: time limit reached"
+            else:
+                try:
+                    r, done = _bg_task(nas, "SYNO.FileStation.DirSize", {"path": json.dumps([p])}, deadline)
+                    row.update({"size": _size(r.get("total_size")), "files": r.get("num_file"),
+                                "folders": r.get("num_dir"), "partial": not done})
+                except ToolError as e:
+                    row["error"] = str(e)
+            rows.append(row)
+        return _table(rows, ["path", "size", "files", "folders", "partial", "error"], path_col="path")
+
+    @tool(Tier.READ, READ)
+    def filestation_md5(
+        files: Annotated[list[str], Field(min_length=1, max_length=20, description='file paths')],
+        timeout_s: Annotated[int, Field(ge=5, le=600, description="overall time limit")] = 120,
+    ) -> dict[str, Any]:
+        """MD5 checksums of files, computed on the NAS, e.g. to check a copy without downloading it. Each file is read in full, so large files take a while and keep the disks busy."""
+        deadline = time.monotonic() + timeout_s
+        problems = _path_problems(nas, files, want_dir=False)
+        rows = []
+        for p in files:
+            row: dict[str, Any] = {"path": p}
+            if p in problems:
+                row["error"] = problems[p]
+            elif time.monotonic() >= deadline:
+                row["error"] = "not started: time limit reached"
+            else:
+                try:
+                    r, done = _bg_task(nas, "SYNO.FileStation.MD5", {"file_path": json.dumps(p)}, deadline)
+                    if done:
+                        row["md5"] = r.get("md5")
+                    else:
+                        row["error"] = "time limit reached"
+                except ToolError as e:
+                    row["error"] = str(e)
+            rows.append(row)
+        return _table(rows, ["path", "md5", "error"], path_col="path")
+
+    @tool(Tier.READ, READ)
+    def filestation_search(
+        path: Annotated[str, Field(description='folder to search under, e.g. "/photos"')],
+        pattern: Annotated[str, Field(description='name pattern, case-insensitive glob, e.g. "*.iso" or "thumbs.db"')] = "",
+        extension: Annotated[str, Field(description='file extension without the dot, e.g. "pdf"')] = "",
+        kind: Literal["all", "file", "dir"] = "all",
+        recursive: bool = True,
+        limit: Annotated[int, Field(ge=1, le=1000)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        timeout_s: Annotated[int, Field(ge=5, le=600)] = 60,
+    ) -> dict[str, Any]:
+        """Find files and folders by name under a folder. Unindexed folders are walked file by file, so a search over a large tree is slow and keeps the disks busy. Each call runs a fresh search; use offset for further pages of the same query. If the time limit is hit, the matches found so far are returned as partial, and later pages may not line up with it: narrow the folder or raise timeout_s."""
+        if not pattern and not extension:
+            raise ToolError("give a pattern or an extension")
+        if problem := _path_problems(nas, [path], want_dir=True).get(path):
+            raise ToolError(f"{path}: {problem}")
+        start: dict[str, Any] = {"folder_path": json.dumps([path]), "recursive": json.dumps(recursive),
+                                 "filetype": json.dumps(kind)}
+        if pattern:
+            start["pattern"] = json.dumps(pattern)
+        if extension:
+            start["extension"] = json.dumps(extension.lstrip("."))
+        # Sorted, so offset pages line up across calls (each call runs a fresh search).
+        listing = {"offset": offset, "limit": limit, "sort_by": "name", "sort_direction": "asc",
+                   "additional": json.dumps(["size", "time"])}
+        r, done = _bg_task(nas, "SYNO.FileStation.Search", start, time.monotonic() + timeout_s, poll="list",
+                           poll_params=listing, cleanup=("stop", "clean"))
+        files = r.get("files") or []
+        clock = nas.call(_clock)
+        rows = [{"path": f.get("path"), "type": "dir" if f.get("isdir") else None,
+                 **{k: v for k, v in _file(f, clock).items() if k != "name"}} for f in files]
+        out = _table(rows, ["path", "type", "size", "modified"], path_col="path", time_col="modified", tz=clock.name)
+        if not done:
+            out["partial"] = True
+        return _page(out, r.get("total"), offset, len(files))
+
     return mcp
 
 
@@ -931,6 +1077,45 @@ def _raw(a: Apis, api: str, method: str, **params: Any) -> Any:
     if not info:
         raise ToolError(f"{api} is not available on this NAS")
     return data(a.sysinfo.request_data(api, info["path"], {"version": info["maxVersion"], "method": method, **params}))
+
+
+MIB = 1024 * 1024  # SYNO.Core.Share sizes are MiB
+BG_POLL_S = 0.5
+
+
+def _bg_task(nas: Nas, api: str, start: dict[str, Any], deadline: float, *, poll: str = "status",
+             poll_params: dict[str, Any] | None = None, cleanup: tuple[str, ...] = ("stop",)) -> tuple[dict[str, Any], bool]:
+    """Run a File Station background task (DirSize, MD5, Search) to completion or until deadline
+    (time.monotonic()). Returns (last poll result, finished). Each poll is its own Nas.call, so the
+    lock isn't held while waiting. The task is always stopped (and cleaned) afterwards, finished or not."""
+    taskid = json.dumps(nas.call(lambda a: _raw(a, api, "start", **start))["taskid"])
+    try:
+        while True:
+            r = nas.call(lambda a: _raw(a, api, poll, taskid=taskid, **(poll_params or {})))
+            if r.get("finished") or time.monotonic() >= deadline:
+                return r, bool(r.get("finished"))
+            time.sleep(BG_POLL_S)
+    finally:
+        for method in cleanup:
+            try:
+                nas.call(lambda a, m=method: _raw(a, api, m, taskid=taskid))
+            except (ToolError, SynoBaseException):
+                pass  # best effort: a failed cleanup mustn't hide the result
+
+
+def _path_problems(nas: Nas, paths: list[str], *, want_dir: bool) -> dict[str, str]:
+    """Paths that don't exist or are the wrong kind, as {path: reason}. DirSize reports a missing
+    folder as empty (0 files) rather than failing, so check before starting a task."""
+    d = nas.call(lambda a: data(a.filestation.get_file_info(path=paths, additional_param=["type"])))
+    out = {}
+    for f in d.get("files", []):
+        p = f.get("path")
+        if f.get("code"):
+            out[p] = {408: "not found", 418: "invalid path (no trailing or double slashes)"}.get(
+                f["code"], f"DSM error {f['code']}")
+        elif bool(f.get("isdir")) != want_dir:
+            out[p] = "not a folder" if want_dir else "is a folder"
+    return out
 
 
 def _syslog(a: Apis, offset: int, limit: int, **params: Any) -> tuple[int, list[dict[str, Any]]]:
