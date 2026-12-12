@@ -324,7 +324,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
     @tool(Tier.READ, READ)
     def storage_status() -> dict[str, Any]:
-        """Disk and volume health: volume usage and free space; drive model, status, SMART, temperature."""
+        """Disk and volume health: volume usage and free space; drive model, status, SMART, temperature; per storage pool, data scrubbing status with the last and next scheduled run."""
 
         def run(a: Apis) -> dict[str, Any]:
             d = data(a.sysinfo.get_volume_info())
@@ -354,11 +354,16 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 }
                 for h in d.get("hdd_info", [])
             ]
-            return {
+            clock = _clock(a)
+            pools = _optional(lambda: _unverified_shape(lambda: _scrub_pools(a, clock)))
+            return _compact({
                 "volumes": _table(volumes, ["name", "status", "total", "used", "free", "used_pct", "encrypted"]),
                 "drives": _table(drives, ["name", "device", "model", "serial", "size", "status", "smart", "temp_c",
                                           "ssd"]),
-            }
+                "pools": _table(pools, ["pool", "status", "scrubbing", "progress", "last_scrub", "next_scrub"])
+                if pools else None,
+                "tz": clock.name if pools else None,
+            })
 
         return nas.call(run)
 
@@ -458,14 +463,18 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
         offset: Annotated[int, Field(ge=0)] = 0,
         keyword: Annotated[str, Field(description="case-sensitive substring of the path")] = "",
         action: Literal["any", "upload", "download", "delete local", "delete remote"] = "any",
+        since: Annotated[str, Field(description='"24h", "7d", "30m" or "YYYY-MM-DD[ HH:MM]" (NAS local time)')] = "",
+        until: Annotated[str, Field(description="same formats as since; a bare date includes that whole day")] = "",
     ) -> dict[str, Any]:
-        """Cloud Sync log history for one connection, newest first: what was uploaded, downloaded or deleted, and errors. Filter by action or keyword."""
+        """Cloud Sync log history for one connection, newest first: what was uploaded, downloaded or deleted, and errors. Filter by action, keyword or time range."""
         codes = {v: k for k, v in CLOUDSYNC_ACTIONS.items()}
 
         def run(a: Apis) -> dict[str, Any]:
             clock = _clock(a)
+            lo, hi = clock.parse_when(since), clock.parse_when(until, end_of_day=True)
+            window = {"date_from": lo or 0, "date_to": hi or int(time.time()) + 86400} if lo or hi else {}
             d = data(a.cloudsync.get_connection_logs(conn_id, keyword=keyword, offset=offset, limit=limit,
-                                                     action=codes.get(action, -1)))
+                                                     action=codes.get(action, -1), **window))
             items = d.get("items", [])
             out = _table(
                 [{"time": clock.fmt(i.get("time")), "action": _action(i.get("action")), "path": i.get("path"),
@@ -942,12 +951,13 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
     @tool(Tier.READ, READ)
     def share_settings() -> dict[str, Any]:
-        """Shared folder settings that decide whether lost or damaged files can be recovered: recycle bin, data checksum (Btrfs integrity), compression, snapshot support, encryption, quota and space used."""
+        """Shared folder settings that decide whether lost or damaged files can be recovered: recycle bin and how long deleted files stay in it (from DSM's recycle bin emptying tasks in Task Scheduler), data checksum (Btrfs integrity), compression, snapshot support, encryption, quota and space used."""
 
         def run(a: Apis) -> dict[str, Any]:
             d = _raw(a, "SYNO.Core.Share", "list", additional=json.dumps(
                 ["recyclebin", "share_quota", "enable_share_cow", "enable_share_compress", "support_snapshot",
                  "encryption", "hidden"]))
+            emptying = _optional(lambda: _unverified_shape(lambda: _recycle_tasks(a)))
             rows = []
             for s in d.get("shares", []):
                 quota = s.get("quota_value")
@@ -958,6 +968,8 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                     "quota": _size(float(quota) * MIB) if quota else None,
                     "recycle_bin": _onoff(s.get("enable_recycle_bin")),
                     "recycle_bin_admin_only": s.get("recycle_bin_admin_only"),
+                    "recycle_bin_emptied": _unverified_shape(lambda: _recycle_retention(emptying, s.get("name")))
+                    if s.get("enable_recycle_bin") and emptying is not None else None,
                     "data_checksum": _onoff(s.get("enable_share_cow")),
                     "compression": _onoff(s.get("enable_share_compress")),
                     "snapshots_supported": _onoff(s.get("support_snapshot")),
@@ -965,7 +977,8 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                     "hidden": s.get("hidden"),
                     "usb": s.get("is_usb_share"),
                 })
-            return _table(rows, ["name", "volume", "used", "quota", "recycle_bin", "recycle_bin_admin_only",
+            return _table(rows, ["name", "volume", "used", "quota", "recycle_bin", "recycle_bin_emptied",
+                                 "recycle_bin_admin_only",
                                  "data_checksum", "compression", "snapshots_supported", "encrypted", "hidden", "usb"])
 
         return nas.call(run)
@@ -1101,6 +1114,72 @@ def _bg_task(nas: Nas, api: str, start: dict[str, Any], deadline: float, *, poll
                 nas.call(lambda a, m=method: _raw(a, api, m, taskid=taskid))
             except (ToolError, SynoBaseException):
                 pass  # best effort: a failed cleanup mustn't hide the result
+
+
+def _unverified_shape(fn: Callable[[], Any]) -> Any:
+    """For fields read from DSM structures only partly seen live: an unexpected shape drops the field
+    (None) instead of failing the whole tool."""
+    try:
+        return fn()
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return None
+
+
+def _scrub_pools(a: Apis, clock: NasClock) -> list[dict[str, Any]]:
+    """Data scrubbing per storage pool, from Storage Manager's SYNO.Storage.CGI.Storage load_info."""
+    rows = []
+    for p in _raw(a, "SYNO.Storage.CGI.Storage", "load_info").get("storagePools") or []:
+        prog = p.get("progress") or {}
+        raw_pct = prog.get("percent")
+        pct = _num(raw_pct) if raw_pct is not None else -1
+        rows.append({
+            "pool": p.get("id"), "status": p.get("status"),
+            "scrubbing": p.get("scrubbingStatus") or None,
+            "progress": f"{pct}% ({prog.get('step')})" if "scrub" in str(prog.get("step")) and pct >= 0 else None,
+            "last_scrub": clock.fmt(p.get("last_done_time")) if p.get("last_done_time") else None,
+            "next_scrub": (clock.fmt(p.get("next_schedule_time")) if p.get("next_schedule_time") else None)
+            if p.get("is_scheduled") else "not scheduled",
+        })
+    return rows
+
+
+def _recycle_tasks(a: Apis) -> list[dict[str, Any]]:
+    """DSM's recycle bin emptying tasks (Task Scheduler type "recycle") with their settings."""
+    out = []
+    for t in data(a.tasks.get_task_list(limit=500)).get("tasks", []):
+        if t.get("type") != "recycle":
+            continue
+        cfg = data(a.tasks.get_task_config(t.get("id"), real_owner=t.get("real_owner") or t.get("owner"),
+                                           type="recycle"))
+        out.append(cfg)
+    return out
+
+
+def _recycle_retention(tasks: list[dict[str, Any]], share: Any) -> str:
+    """How long deleted files stay in a share's recycle bin: the shortest enabled emptying task covering it."""
+    best: tuple[int, str] | None = None
+    disabled = False
+    for t in tasks:
+        extra = t.get("extra") or {}
+        scope = extra.get("clean_share_policy") or {}
+        shares = [x if isinstance(x, str) else (x or {}).get("name") for x in scope.get("shares") or []]
+        if not (scope.get("clean_all") or share in shares):
+            continue
+        if not t.get("enable"):
+            disabled = True
+            continue
+        files = extra.get("clean_file_policy") or {}
+        when = _schedule(t.get("schedule") or {})
+        if files.get("policy") == "time" and files.get("time"):
+            days = _num(files["time"])
+            cand = (days, f"after {days} days (task {t.get('name')!r}, {when})")
+        else:  # only "time" has been seen live; don't guess what other policies keep, and rank them last
+            cand = (1 << 30, f"policy {files.get('policy')!r}, not age-based (task {t.get('name')!r}, {when})")
+        if best is None or cand[0] < best[0]:
+            best = cand
+    if best:
+        return best[1]
+    return "never: the emptying task covering it is disabled" if disabled else "never: no emptying task covers it"
 
 
 def _path_problems(nas: Nas, paths: list[str], *, want_dir: bool) -> dict[str, str]:
