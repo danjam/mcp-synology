@@ -124,16 +124,16 @@ Tools above your chosen level are hidden from the assistant entirely, so it can'
 | Area | You can ask about |
 |---|---|
 | **System** | Model, DSM version, uptime, temperature, CPU and memory load, disk and network activity |
-| **Storage** | Volume usage and free space, drive health (status, SMART, temperature) |
+| **Storage** | Volume usage and free space, drive health (status, SMART, temperature), and data scrubbing per storage pool (status, last and next run) |
 | **Network** | Hostname, gateway, DNS servers, and each network port's IP address, MAC, link speed and MTU |
 | **Packages** | Installed packages, whether each is running, and available updates from Package Center, including third-party sources you've added such as SynoCommunity (flagging security releases) |
 | **Hardware & power** | Disk hibernation timers, recent disk wake-ups, hibernation debug mode, fan mode, power schedule, restart after power loss, Wake-on-LAN and UPS |
-| **Cloud Sync** | Each connection's status, files still to sync, cloud quota, sync folders, bandwidth limits and sync schedule, a time-remaining estimate, live transfers with each file's speed, the full sync log (filter by upload, download or delete, or by file name), and each sync task's direction, delete handling, consistency check and filters |
+| **Cloud Sync** | Each connection's status, files still to sync, cloud quota, sync folders, bandwidth limits and sync schedule, a time-remaining estimate, live transfers with each file's speed, the full sync log (filter by upload, download or delete, by file name, or by time range), and each sync task's direction, delete handling, consistency check and filters |
 | **Task Scheduler** | Every scheduled task with its schedule, next run and last result, and the run history of any task, e.g. "did my nightly task succeed every night this week?" |
 | **Log Center** | System log (hardware, disks, network, updates), connection log (sign-ins and failed logins) and SMB file-access log, filtered by severity, keyword and date range, or summarised (how many, since when, how often, per day or hour) |
 | **Security** | Security Advisor's latest scan and failing checks, and installed certificates with their expiry dates |
 | **Notifications** | DSM's desktop notifications, e.g. security advisories and available updates |
-| **Files** | Shared folders and the settings that decide whether lost files can be recovered (recycle bin, data checksum, snapshot support, quota), folder listings and file details, folder sizes and file counts, MD5 checksums, and searching by name or extension |
+| **Files** | Shared folders and the settings that decide whether lost files can be recovered (recycle bin and how long deleted files stay in it, data checksum, snapshot support, quota), folder listings and file details, folder sizes and file counts, MD5 checksums, and searching by name or extension |
 
 Times are shown in the NAS's own time zone, with the zone named in each answer.
 
