@@ -355,7 +355,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 for h in d.get("hdd_info", [])
             ]
             clock = _clock(a)
-            pools = _optional(lambda: _scrub_pools(a, clock))
+            pools = _optional(lambda: _unverified_shape(lambda: _scrub_pools(a, clock)))
             return _compact({
                 "volumes": _table(volumes, ["name", "status", "total", "used", "free", "used_pct", "encrypted"]),
                 "drives": _table(drives, ["name", "device", "model", "serial", "size", "status", "smart", "temp_c",
@@ -957,7 +957,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
             d = _raw(a, "SYNO.Core.Share", "list", additional=json.dumps(
                 ["recyclebin", "share_quota", "enable_share_cow", "enable_share_compress", "support_snapshot",
                  "encryption", "hidden"]))
-            emptying = _optional(lambda: _recycle_tasks(a))
+            emptying = _optional(lambda: _unverified_shape(lambda: _recycle_tasks(a)))
             rows = []
             for s in d.get("shares", []):
                 quota = s.get("quota_value")
@@ -968,7 +968,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                     "quota": _size(float(quota) * MIB) if quota else None,
                     "recycle_bin": _onoff(s.get("enable_recycle_bin")),
                     "recycle_bin_admin_only": s.get("recycle_bin_admin_only"),
-                    "recycle_bin_emptied": _recycle_retention(emptying, s.get("name"))
+                    "recycle_bin_emptied": _unverified_shape(lambda: _recycle_retention(emptying, s.get("name")))
                     if s.get("enable_recycle_bin") and emptying is not None else None,
                     "data_checksum": _onoff(s.get("enable_share_cow")),
                     "compression": _onoff(s.get("enable_share_compress")),
@@ -1116,12 +1116,22 @@ def _bg_task(nas: Nas, api: str, start: dict[str, Any], deadline: float, *, poll
                 pass  # best effort: a failed cleanup mustn't hide the result
 
 
+def _unverified_shape(fn: Callable[[], Any]) -> Any:
+    """For fields read from DSM structures only partly seen live: an unexpected shape drops the field
+    (None) instead of failing the whole tool."""
+    try:
+        return fn()
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return None
+
+
 def _scrub_pools(a: Apis, clock: NasClock) -> list[dict[str, Any]]:
     """Data scrubbing per storage pool, from Storage Manager's SYNO.Storage.CGI.Storage load_info."""
     rows = []
     for p in _raw(a, "SYNO.Storage.CGI.Storage", "load_info").get("storagePools") or []:
         prog = p.get("progress") or {}
-        pct = _num(prog.get("percent"))
+        raw_pct = prog.get("percent")
+        pct = _num(raw_pct) if raw_pct is not None else -1
         rows.append({
             "pool": p.get("id"), "status": p.get("status"),
             "scrubbing": p.get("scrubbingStatus") or None,
@@ -1163,8 +1173,8 @@ def _recycle_retention(tasks: list[dict[str, Any]], share: Any) -> str:
         if files.get("policy") == "time" and files.get("time"):
             days = _num(files["time"])
             cand = (days, f"after {days} days (task {t.get('name')!r}, {when})")
-        else:
-            cand = (0, f"every run (task {t.get('name')!r}, {when}, policy {files.get('policy')!r})")
+        else:  # only "time" has been seen live; don't guess what other policies keep, and rank them last
+            cand = (1 << 30, f"policy {files.get('policy')!r}, not age-based (task {t.get('name')!r}, {when})")
         if best is None or cand[0] < best[0]:
             best = cand
     if best:
