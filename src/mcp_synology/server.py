@@ -1051,7 +1051,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                            poll_params=listing, cleanup=("stop", "clean"))
         files = r.get("files") or []
         clock = nas.call(_clock)
-        rows = [{"path": f.get("path"), "type": "dir" if f.get("isdir") else None,
+        rows = [{"path": f.get("path"), "type": "dir" if f.get("isdir") else "file",
                  **{k: v for k, v in _file(f, clock).items() if k != "name"}} for f in files]
         out = _table(rows, ["path", "type", "size", "modified"], path_col="path", time_col="modified", tz=clock.name)
         if not done:
