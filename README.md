@@ -125,7 +125,7 @@ Tools above your chosen level are hidden from the assistant entirely, so it can'
 |---|---|
 | **System** | Model, DSM version, uptime, temperature, CPU and memory load, disk and network activity |
 | **Storage** | Volume usage and free space, drive health (status, SMART, temperature), and data scrubbing per storage pool (status, last and next run) |
-| **Network** | Hostname, gateway, DNS servers, and each network port's IP address, MAC, link speed and MTU |
+| **Network** | Hostname, gateway, DNS servers, each network port's IP address, MAC, link speed and MTU, and who's connected right now: DSM sign-ins, SMB sessions with the shared folder each has open, and NFS clients |
 | **Packages** | Installed packages, whether each is running, and available updates from Package Center, including third-party sources you've added such as SynoCommunity (flagging security releases) |
 | **Hardware & power** | Disk hibernation timers, recent disk wake-ups, hibernation debug mode, fan mode, power schedule, restart after power loss, Wake-on-LAN and UPS |
 | **Cloud Sync** | Each connection's status, files still to sync, cloud quota, sync folders, bandwidth limits and sync schedule, a time-remaining estimate, live transfers with each file's speed, the full sync log (filter by upload, download or delete, by file name, or by time range), and each sync task's direction, delete handling, consistency check and filters |
@@ -157,6 +157,7 @@ Times are shown in the NAS's own time zone, with the zone named in each answer.
 - The hibernation debug log itself isn't readable through DSM's API, only whether debug mode is on.
 - Folder sizes, MD5 checksums and searches are worked out by the NAS reading its disks. On large folders they're slow and add load, so each has a time limit: sizes and searches return what they found so far, and an unfinished checksum is reported as timed out.
 - Cloud Sync counts files still to sync per connection, not per sync task.
+- Current connections don't include SSH sessions, and show who is connected, not what each connection is reading or writing.
 - Only one NAS per server entry. Add another entry with a different name for a second NAS.
 
 ## Acknowledgements
