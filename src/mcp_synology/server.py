@@ -756,8 +756,9 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
             counts: dict[str, int] = {}
             for r in rows:
                 counts[r["type"]] = counts.get(r["type"], 0) + 1
-            out = _table(rows, ["type", "user", "from", "detail", "last_active", "signed_in"])
-            return {"by_type": counts, **out, "total": d.get("total"), "tz": clock.name}
+            out = _table(rows, ["type", "user", "from", "detail", "last_active", "signed_in"],
+                         time_col="last_active", tz=clock.name)
+            return {"by_type": counts, **out, "total": d.get("total")}
 
         return nas.call(run)
 
