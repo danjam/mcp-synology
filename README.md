@@ -1,3 +1,5 @@
+![Vibe coded: built with AI, engineer approved, MIT licence. Use at your own risk.](.github/vibe-coded.jpg)
+
 # mcp-synology
 
 Ask your AI assistant about your Synology NAS. This is an [MCP](https://modelcontextprotocol.io) server that lets Claude (or any MCP client) check your NAS's health, storage, Cloud Sync progress, scheduled tasks, logs and files, in plain language.
