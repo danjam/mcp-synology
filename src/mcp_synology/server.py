@@ -975,18 +975,18 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 r, o = rows.get(name), (old or {}).get(name)
                 row: dict[str, Any] = {"folder": name}
                 if r:
-                    row.update(live=_size(r["size"] - r["bin"]), in_bin=_size(r["bin"]) if r["bin"] else None,
+                    row.update(live=_size(r["live"]), in_bin=_size(r["bin"]) if r["bin"] else None,
                                files=r["count"])
                 if old is not None:
                     if r and o:
-                        row.update(live_change=_delta((r["size"] - r["bin"]) - (o["size"] - o["bin"])),
+                        row.update(live_change=_delta(r["live"] - o["live"]),
                                    in_bin_change=_delta(r["bin"] - o["bin"]), files_change=_delta(r["count"] - o["count"], 1))
                     else:
                         row["change"] = "new" if r else "gone"
                 out_rows.append(row)
 
             def total(rs: dict[str, dict[str, int]]) -> dict[str, int]:
-                return {k: sum(v[k] for v in rs.values()) for k in ("size", "bin", "count")}
+                return {k: sum(v[k] for v in rs.values()) for k in ("live", "bin", "count")}
 
             t = total(rows)
             head: dict[str, Any] = {
@@ -995,13 +995,13 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 "compared_to": _run_time(prev) if prev else None,
                 "path": "/" + "/".join(parts) if parts else None,
                 "runs": {"count": len(runs), "oldest": _run_time(runs[0]), "newest": _run_time(runs[-1])},
-                "total": _compact({"live": _size(t["size"] - t["bin"]), "in_bin": _size(t["bin"]) if t["bin"] else None,
+                "total": _compact({"live": _size(t["live"]), "in_bin": _size(t["bin"]) if t["bin"] else None,
                                    "files": t["count"]}),
             }
             if old is not None:
                 ot = total(old)
                 head["total"].update(_compact({
-                    "live_change": _delta((t["size"] - t["bin"]) - (ot["size"] - ot["bin"])),
+                    "live_change": _delta(t["live"] - ot["live"]),
                     "in_bin_change": _delta(t["bin"] - ot["bin"]), "files_change": _delta(t["count"] - ot["count"], 1)}))
             return {**_compact(head), "tz": clock.name,
                     **_table(out_rows, ["folder", "live", "in_bin", "files", "live_change", "in_bin_change",
@@ -1237,14 +1237,14 @@ def _report_rows(a: Apis, profile: Any, run: str, parts: list[str]) -> dict[str,
         if parent is None:
             raise NotInReport(f"/{'/'.join(parts[:i + 1])} is not in the report of {_run_time(run)}")
         rows = usage({"path": parent["path_id"], "folder_id": parent["path_id"]})
-    out = {f"{r['name']}/": {"size": _num(r.get("size")), "bin": _bin(r), "count": _num(r.get("count"))}
+    out = {f"{r['name']}/": _sizes(r)
            for r in rows if r.get("name") not in (None, "..") and "count" in r}
     if parent is not None:
-        loose = {"size": _num(parent.get("size")), "bin": _bin(parent), "count": _num(parent.get("count"))}
+        loose = _sizes(parent)
         for v in out.values():
             for k in loose:
                 loose[k] -= v[k]
-        if loose["size"] or loose["count"]:
+        if loose["live"] or loose["bin"] or loose["count"]:
             out["(files here)"] = loose
     return out
 
@@ -1257,9 +1257,11 @@ class NotInReport(ToolError):
 EMPTY_BIN_BYTES = 4096
 
 
-def _bin(r: dict[str, Any]) -> int:
-    n = _num(r.get("recycle_size"))
-    return n if n > EMPTY_BIN_BYTES else 0
+def _sizes(r: dict[str, Any]) -> dict[str, int]:
+    """A report row as live bytes, bin bytes and file count. "size" includes the recycle bin, so live
+    subtracts the raw bin size; the bin shown is zeroed when it's only an empty bin's own few bytes."""
+    size, bin_ = _num(r.get("size")), _num(r.get("recycle_size"))
+    return {"live": size - bin_, "bin": bin_ if bin_ > EMPTY_BIN_BYTES else 0, "count": _num(r.get("count"))}
 
 
 def _delta(n: int, unit: int | None = None) -> str | int | None:
