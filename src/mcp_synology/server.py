@@ -733,6 +733,35 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
         return nas.call(run)
 
+    @tool(Tier.READ, READ)
+    def current_connections() -> dict[str, Any]:
+        """Who is connected to the NAS right now: DSM and app sign-ins (HTTP/HTTPS), SMB sessions with the shared folder each one has open, and NFS clients, each with user, client IP and times. It shows who is connected, not what each is reading or writing. SSH sessions are not listed. NFS clients have no user or times. DSM sign-ins stay listed until their session expires, so old ones can appear."""
+
+        def run(a: Apis) -> dict[str, Any]:
+            clock = _clock(a)
+            d = _raw(a, "SYNO.Core.CurrentConnection", "list")
+            rows = []
+            for c in d.get("items") or []:
+                nfs = c.get("type") == "NFS"
+                rows.append({
+                    "type": c.get("type") or c.get("protocol"),
+                    "user": c.get("who") or None,
+                    "from": c.get("from"),
+                    "detail": None if c.get("descr") in (None, "", "-") else c.get("descr"),
+                    # NFS rows carry the time of the request, not of any activity.
+                    "last_active": None if nfs else clock.local(c.get("time")),
+                    "signed_in": clock.local(c.get("first_login_time") or None),
+                })
+            rows.sort(key=lambda r: (r["type"] or "", r["last_active"] or ""), reverse=True)
+            counts: dict[str, int] = {}
+            for r in rows:
+                counts[r["type"]] = counts.get(r["type"], 0) + 1
+            out = _table(rows, ["type", "user", "from", "detail", "last_active", "signed_in"],
+                         time_col="last_active", tz=clock.name)
+            return {"by_type": counts, **out, "total": d.get("total")}
+
+        return nas.call(run)
+
     # ---- Packages -----------------------------------------------------------
 
     @tool(Tier.READ, READ)
