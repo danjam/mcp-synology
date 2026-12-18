@@ -1,4 +1,4 @@
-<img src=".github/vibe-coded.jpg" width="320" alt="Vibe coded: built with AI, engineer approved, MIT licence. Use at your own risk.">
+<img src=".github/vibe-coded.jpg" width="320" alt="Vibe coded: built with AI, engineer approved, MIT licence. Built for me. Use at your own risk.">
 
 # mcp-synology
 
