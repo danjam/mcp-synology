@@ -946,7 +946,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 raise ToolError("no Storage Analyzer report profiles are set up on this NAS")
             rep = reports[0]
             if profile:
-                rep = next((r for r in reports if profile in (r.get("id"), r.get("profile_name"))), None)
+                rep = next((r for r in reports if profile in (str(r.get("id")), str(r.get("profile_name")))), None)
                 if rep is None:
                     raise ToolError(f"no report profile {profile!r}; profiles: "
                                     + ", ".join(str(r.get("profile_name")) for r in reports))
@@ -963,9 +963,11 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                 prev = _pick_run(runs, compare_to, clock)
                 if prev == cur:
                     raise ToolError(f"when and compare_to both pick the run of {_run_time(cur)}")
+                if prev > cur:  # run ids sort chronologically
+                    raise ToolError(f"compare_to ({_run_time(prev)}) must be earlier than when ({_run_time(cur)})")
                 try:
                     old = _report_rows(a, pid, prev, parts)
-                except ToolError:
+                except NotInReport:
                     old = {}  # the folder didn't exist yet: everything in it is new
 
             out_rows = []
@@ -1233,19 +1235,31 @@ def _report_rows(a: Apis, profile: Any, run: str, parts: list[str]) -> dict[str,
     for i, name in enumerate(parts):
         parent = next((r for r in rows if r.get("name") == name and "count" in r), None)
         if parent is None:
-            raise ToolError(f"/{'/'.join(parts[:i + 1])} is not in the report of {_run_time(run)}")
+            raise NotInReport(f"/{'/'.join(parts[:i + 1])} is not in the report of {_run_time(run)}")
         rows = usage({"path": parent["path_id"], "folder_id": parent["path_id"]})
-    out = {f"{r['name']}/": {"size": _num(r.get("size")), "bin": _num(r.get("recycle_size")), "count": _num(r.get("count"))}
+    out = {f"{r['name']}/": {"size": _num(r.get("size")), "bin": _bin(r), "count": _num(r.get("count"))}
            for r in rows if r.get("name") not in (None, "..") and "count" in r}
     if parent is not None:
-        loose = {"size": _num(parent.get("size")), "bin": _num(parent.get("recycle_size")),
-                 "count": _num(parent.get("count"))}
+        loose = {"size": _num(parent.get("size")), "bin": _bin(parent), "count": _num(parent.get("count"))}
         for v in out.values():
             for k in loose:
                 loose[k] -= v[k]
         if loose["size"] or loose["count"]:
             out["(files here)"] = loose
     return out
+
+
+class NotInReport(ToolError):
+    """The requested folder isn't in a report run (it didn't exist yet, or the path is wrong)."""
+
+
+# An empty recycle bin still reports a few bytes (74 on DSM 7.4.1, probably its own metadata file).
+EMPTY_BIN_BYTES = 4096
+
+
+def _bin(r: dict[str, Any]) -> int:
+    n = _num(r.get("recycle_size"))
+    return n if n > EMPTY_BIN_BYTES else 0
 
 
 def _delta(n: int, unit: int | None = None) -> str | int | None:
