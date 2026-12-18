@@ -971,7 +971,7 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
                     old = {}  # the folder didn't exist yet: everything in it is new
 
             out_rows = []
-            for name in sorted(set(rows) | set(old or {}), key=lambda n: -(rows.get(n) or {}).get("size", -1)):
+            for name in sorted(set(rows) | set(old or {}), key=lambda n: -(rows[n]["live"] + rows[n]["bin"]) if n in rows else 1):
                 r, o = rows.get(name), (old or {}).get(name)
                 row: dict[str, Any] = {"folder": name}
                 if r:
