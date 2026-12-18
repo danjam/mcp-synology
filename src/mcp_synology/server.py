@@ -926,6 +926,89 @@ def build(settings: Settings, nas: Nas) -> MCPServer:
 
         return nas.call(run)
 
+    # ---- Storage Analyzer ---------------------------------------------------
+
+    @tool(Tier.READ, READ)
+    def storage_report(
+        path: Annotated[str, Field(description='folder to break down, e.g. "/photos" or "/photos/2024"; '
+                                               'empty = every shared folder')] = "",
+        when: Annotated[str, Field(description='which run: empty = latest, "7d" = the last run at least 7 days ago, '
+                                               '"YYYY-MM-DD" = the last run on or before that day')] = "",
+        compare_to: Annotated[str, Field(description='an earlier run to compare with, same forms as when, e.g. "7d"')] = "",
+        profile: Annotated[str, Field(description="Storage Analyzer report profile; empty = the first one")] = "",
+    ) -> dict[str, Any]:
+        """Folder sizes and file counts from Storage Analyzer's scheduled reports: what is using the space, and with compare_to, what grew or shrank between two runs. Reads the stored reports, so it is fast and doesn't touch the disks, but each run is a snapshot from when it ran ("run"). "live" is the folder's files; "in_bin" is deleted files waiting in its recycle bin, which still use space until the bin is emptied. Rows are subfolders; files directly in the folder are one "(files here)" row. "runs" gives the oldest and newest run available."""
+
+        def run(a: Apis) -> dict[str, Any]:
+            clock = _clock(a)
+            reports = _raw(a, "SYNO.Core.Report", "list").get("reports") or []
+            if not reports:
+                raise ToolError("no Storage Analyzer report profiles are set up on this NAS")
+            rep = reports[0]
+            if profile:
+                rep = next((r for r in reports if profile in (str(r.get("id")), str(r.get("profile_name")))), None)
+                if rep is None:
+                    raise ToolError(f"no report profile {profile!r}; profiles: "
+                                    + ", ".join(str(r.get("profile_name")) for r in reports))
+            pid = rep.get("id")
+            hist = _raw(a, "SYNO.Core.Report.History", "get", id=json.dumps(pid)).get("histories") or []
+            runs = sorted(h["time"] for h in hist if h.get("time"))
+            if not runs:
+                raise ToolError(f"report {rep.get('profile_name')!r} has no runs yet")
+            parts = [p for p in path.strip("/").split("/") if p]
+            cur = _pick_run(runs, when, clock)
+            rows = _report_rows(a, pid, cur, parts)
+            prev = old = None
+            if compare_to:
+                prev = _pick_run(runs, compare_to, clock)
+                if prev == cur:
+                    raise ToolError(f"when and compare_to both pick the run of {_run_time(cur)}")
+                if prev > cur:  # run ids sort chronologically
+                    raise ToolError(f"compare_to ({_run_time(prev)}) must be earlier than when ({_run_time(cur)})")
+                try:
+                    old = _report_rows(a, pid, prev, parts)
+                except NotInReport:
+                    old = {}  # the folder didn't exist yet: everything in it is new
+
+            out_rows = []
+            for name in sorted(set(rows) | set(old or {}), key=lambda n: -(rows.get(n) or {}).get("size", -1)):
+                r, o = rows.get(name), (old or {}).get(name)
+                row: dict[str, Any] = {"folder": name}
+                if r:
+                    row.update(live=_size(r["size"] - r["bin"]), in_bin=_size(r["bin"]) if r["bin"] else None,
+                               files=r["count"])
+                if old is not None:
+                    if r and o:
+                        row.update(live_change=_delta((r["size"] - r["bin"]) - (o["size"] - o["bin"])),
+                                   in_bin_change=_delta(r["bin"] - o["bin"]), files_change=_delta(r["count"] - o["count"], 1))
+                    else:
+                        row["change"] = "new" if r else "gone"
+                out_rows.append(row)
+
+            def total(rs: dict[str, dict[str, int]]) -> dict[str, int]:
+                return {k: sum(v[k] for v in rs.values()) for k in ("size", "bin", "count")}
+
+            t = total(rows)
+            head: dict[str, Any] = {
+                "report": rep.get("profile_name"),
+                "run": _run_time(cur),
+                "compared_to": _run_time(prev) if prev else None,
+                "path": "/" + "/".join(parts) if parts else None,
+                "runs": {"count": len(runs), "oldest": _run_time(runs[0]), "newest": _run_time(runs[-1])},
+                "total": _compact({"live": _size(t["size"] - t["bin"]), "in_bin": _size(t["bin"]) if t["bin"] else None,
+                                   "files": t["count"]}),
+            }
+            if old is not None:
+                ot = total(old)
+                head["total"].update(_compact({
+                    "live_change": _delta((t["size"] - t["bin"]) - (ot["size"] - ot["bin"])),
+                    "in_bin_change": _delta(t["bin"] - ot["bin"]), "files_change": _delta(t["count"] - ot["count"], 1)}))
+            return {**_compact(head), "tz": clock.name,
+                    **_table(out_rows, ["folder", "live", "in_bin", "files", "live_change", "in_bin_change",
+                                        "files_change", "change"])}
+
+        return nas.call(run)
+
     # ---- File Station -------------------------------------------------------
 
     @tool(Tier.READ, READ)
@@ -1119,6 +1202,73 @@ def _raw(a: Apis, api: str, method: str, **params: Any) -> Any:
     if not info:
         raise ToolError(f"{api} is not available on this NAS")
     return data(a.sysinfo.request_data(api, info["path"], {"version": info["maxVersion"], "method": method, **params}))
+
+
+def _run_time(run: str) -> str:
+    """Storage Analyzer run ids are NAS-local times, "2026-12-18_04-00-02"."""
+    day, _, hms = run.partition("_")
+    return f"{day} {hms.replace('-', ':')}"
+
+
+def _pick_run(runs: list[str], spec: str, clock: NasClock) -> str:
+    """The latest run (runs sorted oldest first) at or before ``spec``; empty = the latest run."""
+    if not spec:
+        return runs[-1]
+    if spec in runs:
+        return spec
+    limit = clock.parse_when(spec, end_of_day=True)
+    eligible = [r for r in runs if (clock.epoch(_run_time(r)) or 0) <= (limit or 0)]
+    if not eligible:
+        raise ToolError(f"no report run at or before {spec!r}; the oldest is {_run_time(runs[0])}")
+    return eligible[-1]
+
+
+def _report_rows(a: Apis, profile: Any, run: str, parts: list[str]) -> dict[str, dict[str, int]]:
+    """Subfolder sizes in one report run, by folder name ("name/"). Folder ids differ between runs,
+    so a path is walked by name from the share list, as DSM's own UI drills down."""
+
+    def usage(filt: dict[str, Any]) -> list[dict[str, Any]]:
+        return _raw(a, "SYNO.Core.Report.Analyzer.Share", "usage", profile=json.dumps(profile),
+                    time=json.dumps(run), filter=json.dumps(filt)).get("analyses") or []
+
+    rows, parent = usage({}), None
+    for i, name in enumerate(parts):
+        parent = next((r for r in rows if r.get("name") == name and "count" in r), None)
+        if parent is None:
+            raise NotInReport(f"/{'/'.join(parts[:i + 1])} is not in the report of {_run_time(run)}")
+        rows = usage({"path": parent["path_id"], "folder_id": parent["path_id"]})
+    out = {f"{r['name']}/": {"size": _num(r.get("size")), "bin": _bin(r), "count": _num(r.get("count"))}
+           for r in rows if r.get("name") not in (None, "..") and "count" in r}
+    if parent is not None:
+        loose = {"size": _num(parent.get("size")), "bin": _bin(parent), "count": _num(parent.get("count"))}
+        for v in out.values():
+            for k in loose:
+                loose[k] -= v[k]
+        if loose["size"] or loose["count"]:
+            out["(files here)"] = loose
+    return out
+
+
+class NotInReport(ToolError):
+    """The requested folder isn't in a report run (it didn't exist yet, or the path is wrong)."""
+
+
+# An empty recycle bin still reports a few bytes (74 on DSM 7.4.1, probably its own metadata file).
+EMPTY_BIN_BYTES = 4096
+
+
+def _bin(r: dict[str, Any]) -> int:
+    n = _num(r.get("recycle_size"))
+    return n if n > EMPTY_BIN_BYTES else 0
+
+
+def _delta(n: int, unit: int | None = None) -> str | int | None:
+    """Signed change: bytes as "+1.20 GB", or a plain signed count with ``unit``; 0 = absent (no change)."""
+    if not n:
+        return None
+    if unit:
+        return f"{n:+d}"
+    return ("+" if n > 0 else "-") + str(_size(abs(n)))
 
 
 MIB = 1024 * 1024  # SYNO.Core.Share sizes are MiB

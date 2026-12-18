@@ -124,7 +124,7 @@ Tools above your chosen level are hidden from the assistant entirely, so it can'
 | Area | You can ask about |
 |---|---|
 | **System** | Model, DSM version, uptime, temperature, CPU and memory load, disk and network activity |
-| **Storage** | Volume usage and free space, drive health (status, SMART, temperature), and data scrubbing per storage pool (status, last and next run) |
+| **Storage** | Volume usage and free space, drive health (status, SMART, temperature), and data scrubbing per storage pool (status, last and next run), and Storage Analyzer's scheduled reports: what is using the space in each shared folder and subfolder, how much is deleted files still in recycle bins, and what grew or shrank between two runs (e.g. "what grew this week?") |
 | **Network** | Hostname, gateway, DNS servers, each network port's IP address, MAC, link speed and MTU, and who's connected right now: DSM sign-ins, SMB sessions with the shared folder each has open, and NFS clients |
 | **Packages** | Installed packages, whether each is running, and available updates from Package Center, including third-party sources you've added such as SynoCommunity (flagging security releases) |
 | **Hardware & power** | Disk hibernation timers, recent disk wake-ups, hibernation debug mode, fan mode, power schedule, restart after power loss, Wake-on-LAN and UPS |
